@@ -1431,6 +1431,8 @@ func (r *GroupRuntime) SetBest(groupKey string, memberRef string, tag string) {
 	r.Mutex.Lock()
 	defer r.Mutex.Unlock()
 	item := r.ensureLocked(groupKey)
+	item.CurrentMember = memberRef
+	item.CurrentTag = tag
 	item.BestMember = memberRef
 	item.BestTag = tag
 	item.UpdatedAt = time.Now().Format(time.RFC3339)
@@ -1452,10 +1454,12 @@ func (r *GroupRuntime) ensureLocked(groupKey string) *DynamicGroupStatus {
 // cloneDynamicGroupStatus 复制动态组状态，避免 Web 读到可变 map。
 func cloneDynamicGroupStatus(item DynamicGroupStatus) DynamicGroupStatus {
 	next := DynamicGroupStatus{
-		BestMember: item.BestMember,
-		BestTag:    item.BestTag,
-		UpdatedAt:  item.UpdatedAt,
-		Results:    map[string][]GroupProbeRecord{},
+		CurrentMember: item.CurrentMember,
+		CurrentTag:    item.CurrentTag,
+		BestMember:    item.BestMember,
+		BestTag:       item.BestTag,
+		UpdatedAt:     item.UpdatedAt,
+		Results:       map[string][]GroupProbeRecord{},
 	}
 	for key, records := range item.Results {
 		next.Results[key] = append([]GroupProbeRecord(nil), records...)
@@ -1533,8 +1537,6 @@ type App struct {
 	RuntimeMutex sync.Mutex
 	// GroupRuntime 保存动态组内存探测状态。
 	GroupRuntime *GroupRuntime
-	// DynamicProbeMutex 串行化动态组探测，避免多个触发源同时切换。
-	DynamicProbeMutex sync.Mutex
 	// SingBoxMutex 保护 sing-box 子进程句柄。
 	SingBoxMutex sync.Mutex
 	// SingBoxCmd 是当前由编排器托管的 sing-box 子进程。
@@ -1549,28 +1551,10 @@ type App struct {
 	SingBoxRestarting bool
 	// SingBoxBackoff 保存异常退出后的重拉退避。
 	SingBoxBackoff time.Duration
-	// LogProbeTrigger 保存日志异常触发动态组探测的退避状态。
-	LogProbeTrigger LogProbeTriggerState
-	// DNSHealth 监控 hijack-dns 的 direct 和 remote 分支。
-	DNSHealth *DNSHealthMonitor
 	// TrafficStats 保存当前进程采集的每日代理流量。
 	TrafficStats *TrafficStats
 	// PrimaryWarnings 保存订阅刷新造成的主备组主节点缺失告警。
 	PrimaryWarnings *PrimaryWarningStore
-}
-
-// LogProbeTriggerState 表示日志触发探测状态，适用于抑制异常风暴。
-type LogProbeTriggerState struct {
-	// Mutex 保护退避和运行标记。
-	Mutex sync.Mutex
-	// LastTriggeredAt 是上一次允许触发探测的时间。
-	LastTriggeredAt time.Time
-	// LastErrorAt 是最近一次看到可触发异常的时间。
-	LastErrorAt time.Time
-	// BackoffIndex 是当前使用的退避档位下标。
-	BackoffIndex int
-	// Running 表示日志触发的动态组探测正在执行。
-	Running bool
 }
 
 // clashLogEntry 表示 Clash API /logs 返回的一行 JSON。
@@ -1597,6 +1581,12 @@ type trackedOutboundTag struct {
 
 // GroupRuntime 表示动态组内存运行状态。
 type GroupRuntime struct {
+	// reload 通知调度器重新计算热切后的引用关系。
+	reload chan struct{}
+	// alerts 将业务异常交给唯一的动态组调度器。
+	alerts chan string
+	// manual 把默认目标的手动探测交给组调度器。
+	manual chan manualProbe
 	// Mutex 保护动态组探测结果。
 	Mutex sync.Mutex
 	// Groups 保存每个动态组的探测状态。
@@ -2037,6 +2027,8 @@ type WebProbeResponse struct {
 
 // WebConnectionsResponse 表示 Web 连接流水响应。
 type WebConnectionsResponse struct {
+	// Groups 提供最新运行状态，避免页面重载整份配置。
+	Groups map[string]DynamicGroupStatus `json:"groups,omitempty"`
 	// UpdatedAt 是本次读取连接的时间。
 	UpdatedAt string `json:"updated_at"`
 	// Total 是当前连接数量。
@@ -2214,7 +2206,7 @@ func NewAppFromFlags() *App {
 
 // NewGroupRuntime 创建动态组内存状态，适用于 daemon 周期探测。
 func NewGroupRuntime() *GroupRuntime {
-	return &GroupRuntime{Groups: map[string]*DynamicGroupStatus{}}
+	return &GroupRuntime{reload: make(chan struct{}, 1), alerts: make(chan string, 32), manual: make(chan manualProbe), Groups: map[string]*DynamicGroupStatus{}}
 }
 
 // ResolveSingBoxRuntime 返回实际 sing-box 二进制和工作目录。
@@ -2923,8 +2915,6 @@ func (a *App) Daemon() error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	a.DNSHealth = NewDNSHealthMonitor(DefaultDNSHealthConfig(), a.Logger, a.Restart)
-	go a.DNSHealth.Run(ctx)
 	go a.RunDynamicGroupProber(ctx)
 	go a.RunClashLogProbeTrigger(ctx)
 	go a.TrafficStats.Run(ctx, a.FetchWebConnections)
@@ -2981,60 +2971,9 @@ func (a *App) Daemon() error {
 	}
 }
 
-// RunDynamicGroupProber 周期探测被配置引用的动态组。
-func (a *App) RunDynamicGroupProber(ctx context.Context) {
-	timer := time.NewTimer(0)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-			startedAt := time.Now()
-			a.probeReferencedDynamicGroups(ctx)
-			nextWait := defaultGroupProbeCycle - time.Since(startedAt)
-			if nextWait < 0 {
-				nextWait = 0
-			}
-			timer.Reset(nextWait)
-		}
-	}
-}
-
-// probeReferencedDynamicGroups 探测所有被配置引用的动态组。
-func (a *App) probeReferencedDynamicGroups(ctx context.Context) {
-	a.DynamicProbeMutex.Lock()
-	defer a.DynamicProbeMutex.Unlock()
-	cfg, err := a.LoadConfig()
-	if err != nil {
-		a.Logger.Warn("动态组读取配置失败 err=%v", err)
-		return
-	}
-	if !ServiceEnabled(cfg) {
-		return
-	}
-	groups := referencedDynamicGroups(cfg)
-	if len(groups) == 0 {
-		return
-	}
-	memberTags, err := a.ResolveMemberTagMap(&cfg)
-	if err != nil {
-		a.Logger.Warn("动态组解析成员失败 err=%v", err)
-		return
-	}
-	for _, group := range groups {
-		if !sleepContext(ctx, 0) {
-			return
-		}
-		if err := a.ProbeDynamicGroup(ctx, group, memberTags); err != nil {
-			a.Logger.Warn("动态组探测失败 group=%s err=%v", group.Key, err)
-		}
-	}
-}
-
 // RunClashLogProbeTrigger 订阅 Clash 日志，按当前 group 担当异常触发探测。
 //
-// 适用场景：当前出口是动态 group 且担当节点出现超时错误时。
+// 适用场景：默认出口或分流规则的动态组出现超时错误时。
 // 示例：error payload 含当前担当 tag -> 触发一次动态组探测。
 func (a *App) RunClashLogProbeTrigger(ctx context.Context) {
 	for {
@@ -3105,214 +3044,23 @@ func (a *App) handleClashLogLine(ctx context.Context, tracker *ClashLogTracker, 
 	case "info":
 		tracker.Remember(payload)
 	case "error":
-		if isDNSExchangeFailure(payload) {
-			a.TriggerDNSHealthCheck("dns exchange failed")
+		// DNS 错误可能来自共享依赖，不能用于判定某一个代理节点故障。
+		if strings.Contains(payload, "dns: exchange failed") {
+			return
 		}
 		tag := outboundTagFromLogPayload(payload)
 		if tag == "" {
 			tag = tracker.TagFor(payload)
 		}
-		if a.shouldTriggerProbeForLogError(tag, payload) {
-			a.triggerDynamicProbeFromLog(ctx, tag)
-		}
-	}
-}
-
-// shouldTriggerProbeForLogError 判断日志错误是否对应当前 group 担当节点。
-//
-// 适用场景：过滤 direct、本地异常和非当前担当节点错误。
-// 示例：当前 group 担当 tag == failedTag -> true。
-func (a *App) shouldTriggerProbeForLogError(failedTag string, payload string) bool {
-	failedTag = SanitizeTag(failedTag)
-	if failedTag == "" || !isProxyFailureTag(failedTag) || !isProbeTriggerError(payload) {
-		return false
-	}
-	group, activeTag, ok := a.currentDefaultGroupActiveTag()
-	if !ok || failedTag != activeTag {
-		return false
-	}
-	if a.Logger != nil {
-		a.Logger.Warn("当前 group 担当异常，准备触发探测 group=%s tag=%s err=%s", group.Key, failedTag, payload)
-	}
-	return true
-}
-
-// currentDefaultGroupActiveTag 返回当前默认 group 的实时担当节点。
-//
-// 适用场景：日志异常只在当前默认出口是 group 时触发。
-// 示例：policy.default=group-main -> 返回 group-main selector now。
-func (a *App) currentDefaultGroupActiveTag() (DynamicGroupConfig, string, bool) {
-	cfg, err := a.LoadConfig()
-	if err != nil || !ServiceEnabled(cfg) {
-		return DynamicGroupConfig{}, "", false
-	}
-	group, ok := defaultDynamicGroup(cfg)
-	if !ok {
-		return DynamicGroupConfig{}, "", false
-	}
-	groupTag := RuntimeBackendTag("group", group.Key)
-	activeTag, err := a.ClashSelectorNow(groupTag)
-	if err != nil || activeTag == "" {
-		if a.GroupRuntime != nil {
-			activeTag = a.GroupRuntime.BestTag(group.Key)
-		}
-	}
-	activeTag = SanitizeTag(activeTag)
-	if activeTag == "" {
-		return DynamicGroupConfig{}, "", false
-	}
-	return group, activeTag, true
-}
-
-// triggerDynamicProbeFromLog 按退避触发一次动态组探测。
-//
-// 适用场景：日志已确认当前担当节点出现超时类异常。
-// 示例：第一次立刻触发，后续按 3s/10s/30s/60s 抑制。
-func (a *App) triggerDynamicProbeFromLog(ctx context.Context, failedTag string) {
-	if !a.allowLogProbeTrigger(time.Now()) {
-		return
-	}
-	go func() {
-		defer a.finishLogProbeTrigger()
-		a.probeReferencedDynamicGroups(ctx)
-		if a.Logger != nil {
-			a.Logger.Info("日志异常触发动态组探测完成 tag=%s", failedTag)
-		}
-	}()
-}
-
-// allowLogProbeTrigger 判断本次日志异常是否可以启动探测。
-//
-// 适用场景：防止大量连接同时失败时重复探测。
-// 示例：首次 true，3 秒内第二次 false。
-func (a *App) allowLogProbeTrigger(now time.Time) bool {
-	state := &a.LogProbeTrigger
-	state.Mutex.Lock()
-	defer state.Mutex.Unlock()
-	if len(logTriggerBackoffDelays) == 0 {
-		return false
-	}
-	if !state.LastErrorAt.IsZero() && now.Sub(state.LastErrorAt) > time.Minute {
-		state.BackoffIndex = 0
-	}
-	state.LastErrorAt = now
-	if state.Running {
-		return false
-	}
-	if !state.LastTriggeredAt.IsZero() {
-		backoff := logTriggerBackoffDelays[minInt(state.BackoffIndex, len(logTriggerBackoffDelays)-1)]
-		if now.Sub(state.LastTriggeredAt) < backoff {
-			return false
-		}
-	}
-	state.LastTriggeredAt = now
-	if state.BackoffIndex < len(logTriggerBackoffDelays)-1 {
-		state.BackoffIndex++
-	}
-	state.Running = true
-	return true
-}
-
-// finishLogProbeTrigger 标记日志触发探测结束。
-//
-// 适用场景：异步探测完成后允许下一次退避窗口触发。
-// 示例：Running=true -> false。
-func (a *App) finishLogProbeTrigger() {
-	state := &a.LogProbeTrigger
-	state.Mutex.Lock()
-	defer state.Mutex.Unlock()
-	state.Running = false
-}
-
-// ProbeDynamicGroup 执行动态组三轮探测并切换 selector。
-func (a *App) ProbeDynamicGroup(ctx context.Context, group DynamicGroupConfig, memberTags map[string]string) error {
-	if a.GroupRuntime == nil {
-		a.GroupRuntime = NewGroupRuntime()
-	}
-	groupTag := RuntimeBackendTag("group", group.Key)
-	activeMembers := GroupMemberTags(group, memberTags)
-	if len(activeMembers) == 0 {
-		return fmt.Errorf("动态组没有可用成员: %s", group.Key)
-	}
-	immediateMember := a.GroupRuntime.Status(group.Key).BestMember
-	for i, delay := range groupProbeDelays {
-		if !sleepContext(ctx, delay) {
-			return ctx.Err()
-		}
-		for _, memberRef := range group.Members {
-			tag := activeMembers[memberRef]
-			if tag == "" {
-				continue
-			}
-			record := GroupProbeRecord{At: time.Now().Format(time.RFC3339)}
-			delayMS, err := a.ProbeOutboundDelay(tag, "")
-			if err != nil {
-				record.Error = err.Error()
-			} else {
-				record.OK = true
-				record.DelayMS = delayMS
-			}
-			a.GroupRuntime.AppendProbe(group.Key, memberRef, record)
-			a.Logger.Info("动态组探测 group=%s member=%s round=%d ok=%v delay=%d", group.Key, memberRef, i+1, record.OK, record.DelayMS)
-			// 触发条件：主备模式主节点最新探测失败。
-			// 不能直接等三轮结束，否则失败已经出现时仍会继续走主节点。
-			// 防止故障主节点在完整探测窗口内继续承载流量。
-			nextImmediateMember, switchErr := a.SwitchPrimaryBackupAfterProbe(group, groupTag, activeMembers, immediateMember)
-			if switchErr != nil {
-				return switchErr
-			}
-			if nextImmediateMember != "" {
-				immediateMember = nextImmediateMember
+		if isProxyFailureTag(tag) && isProbeTriggerError(payload) && a.GroupRuntime != nil {
+			// 日志读取不等待 Clash API。告警风暴时由调度器合并同一节点的异常。
+			select {
+			case a.GroupRuntime.alerts <- tag:
+			case <-ctx.Done():
+			default:
 			}
 		}
 	}
-	status := a.GroupRuntime.Status(group.Key)
-	bestMember := EvaluateGroupTarget(group, status.Results)
-	if bestMember == "" {
-		return fmt.Errorf("动态组没有成功探测结果: %s", group.Key)
-	}
-	bestTag := activeMembers[bestMember]
-	currentMember := status.BestMember
-	a.GroupRuntime.SetBest(group.Key, bestMember, bestTag)
-	if err := a.SwitchSelectorOutbound(groupTag, bestTag); err != nil {
-		return err
-	}
-	if normalizeDynamicGroupMode(group.Mode) == dynamicGroupModePrimaryBackup {
-		if bestMember == group.Primary && currentMember != "" && currentMember != group.Primary {
-			a.Logger.Info("主备组主节点恢复 group=%s primary=%s tag=%s", group.Key, group.Primary, bestTag)
-		} else if bestMember != group.Primary && currentMember != bestMember {
-			a.Logger.Warn("主备组主节点失败，切换备节点 group=%s primary=%s backup=%s tag=%s", group.Key, group.Primary, bestMember, bestTag)
-		}
-	} else {
-		a.Logger.Info("动态组切换 group=%s member=%s tag=%s", group.Key, bestMember, bestTag)
-	}
-	return nil
-}
-
-// SwitchPrimaryBackupAfterProbe 在主节点单次失败后立即切到已知可用备节点。
-func (a *App) SwitchPrimaryBackupAfterProbe(group DynamicGroupConfig, groupTag string, activeMembers map[string]string, currentMember string) (string, error) {
-	if normalizeDynamicGroupMode(group.Mode) != dynamicGroupModePrimaryBackup {
-		return "", nil
-	}
-	primary := strings.TrimSpace(group.Primary)
-	if currentMember != "" && currentMember != primary {
-		return "", nil
-	}
-	status := a.GroupRuntime.Status(group.Key)
-	bestMember := EvaluatePrimaryBackupImmediateTarget(group, status.Results)
-	if bestMember == "" || bestMember == currentMember {
-		return "", nil
-	}
-	bestTag := activeMembers[bestMember]
-	if bestTag == "" {
-		return "", nil
-	}
-	a.GroupRuntime.SetBest(group.Key, bestMember, bestTag)
-	if err := a.SwitchSelectorOutbound(groupTag, bestTag); err != nil {
-		return "", err
-	}
-	a.Logger.Warn("主备组主节点失败，立即切换备节点 group=%s primary=%s backup=%s tag=%s", group.Key, group.Primary, bestMember, bestTag)
-	return bestMember, nil
 }
 
 // ResolveMemberTagMap 解析所有真实节点链路 key 到 outbound tag。
@@ -3490,9 +3238,8 @@ func normalizeDynamicGroupPrimary(mode string, primary string, members []string)
 	return firstString(members)
 }
 
-// SwitchSelectorOutbound 通过 Clash API 切换 selector 当前出口。
+// SwitchSelectorOutbound 只切换指定出口。示例：group-main -> static-b。
 func (a *App) SwitchSelectorOutbound(selectorTag string, outboundTag string) error {
-	previousTag, previousErr := a.ClashSelectorNow(selectorTag)
 	endpoint := "http://" + defaultClashAPIListen + "/proxies/" + url.PathEscape(selectorTag)
 	body, err := json.Marshal(map[string]string{"name": outboundTag})
 	if err != nil {
@@ -3513,21 +3260,7 @@ func (a *App) SwitchSelectorOutbound(selectorTag string, outboundTag string) err
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("selector 切换失败: %s %s", resp.Status, strings.TrimSpace(string(data)))
 	}
-	if previousErr == nil && SanitizeTag(previousTag) != SanitizeTag(outboundTag) {
-		a.TriggerDNSHealthCheck("selector changed")
-	}
 	return nil
-}
-
-// TriggerDNSHealthCheck 请求 DNS 模块立即检查 remote-dns 链路。
-//
-// 适用场景：selector 已切换或日志出现 DNS exchange failed。
-// 示例：TriggerDNSHealthCheck("selector changed") -> 合并排队一次检查。
-func (a *App) TriggerDNSHealthCheck(reason string) {
-	if a.DNSHealth == nil {
-		return
-	}
-	a.DNSHealth.Trigger(reason)
 }
 
 // CloseClashConnections 关闭 sing-box 当前连接，适用于 selector 热切后立即生效。
@@ -4318,7 +4051,7 @@ func (w *WebServer) handleNodeProbe(rw http.ResponseWriter, req *http.Request) {
 		writeJSON(rw, http.StatusNotFound, map[string]string{"error": "outbound not found"})
 		return
 	}
-	delay, err := w.App.ProbeOutboundDelay(body.Tag, body.URL)
+	delay, err := w.App.probeNode(req.Context(), body.Tag, body.URL)
 	if err != nil {
 		writeJSON(rw, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -4356,6 +4089,7 @@ func (w *WebServer) handleConnections(rw http.ResponseWriter, req *http.Request)
 		writeJSON(rw, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	connections.Groups = w.App.GroupRuntime.snapshot()
 	writeJSON(rw, http.StatusOK, connections)
 }
 
@@ -4998,6 +4732,12 @@ func (a *App) SyncSelectorSwitches(switches map[string]string) error {
 			return err
 		}
 	}
+	if a.GroupRuntime != nil {
+		select {
+		case a.GroupRuntime.reload <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 
@@ -5413,41 +5153,6 @@ func (a *App) SaveWebSetup(req WebSetupRequest) error {
 	return SaveConfig(a.ConfigPath, cfg)
 }
 
-// ProbeOutboundDelay 使用 sing-box Clash API 探测指定 outbound。
-func (a *App) ProbeOutboundDelay(tag string, probeURL string) (int, error) {
-	cleanTag := SanitizeTag(tag)
-	if cleanTag == "" {
-		return 0, errors.New("outbound tag 为空")
-	}
-	cleanURL, err := NormalizeProbeURL(probeURL)
-	if err != nil {
-		return 0, err
-	}
-	endpoint := url.URL{
-		Scheme: "http",
-		Host:   defaultClashAPIListen,
-		Path:   "/proxies/" + url.PathEscape(cleanTag) + "/delay",
-	}
-	query := endpoint.Query()
-	query.Set("timeout", strconv.Itoa(defaultProbeTimeoutMS))
-	query.Set("url", cleanURL)
-	endpoint.RawQuery = query.Encode()
-	client := &http.Client{Timeout: time.Duration(defaultProbeTimeoutMS+500) * time.Millisecond}
-	deadline := time.Now().Add(3 * time.Second)
-	var lastErr error
-	for {
-		delay, err := fetchClashDelay(client, endpoint.String())
-		if err == nil {
-			return delay, nil
-		}
-		lastErr = err
-		if time.Now().After(deadline) {
-			return 0, lastErr
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
-}
-
 // NormalizeProbeURL 清洗 Web 临时探测 URL，空值回退默认地址。
 func NormalizeProbeURL(raw string) (string, error) {
 	clean := strings.TrimSpace(raw)
@@ -5486,27 +5191,6 @@ func (a *App) ClashSelectorNow(tag string) (string, error) {
 		return "", err
 	}
 	return data.Now, nil
-}
-
-// fetchClashDelay 请求 sing-box Clash API 的单节点 delay 接口。
-func fetchClashDelay(client *http.Client, endpoint string) (int, error) {
-	resp, err := client.Get(endpoint)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return 0, fmt.Errorf("clash api 状态异常: %s %s", resp.Status, strings.TrimSpace(string(body)))
-	}
-	var data clashDelayResponse
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		return 0, err
-	}
-	if data.Delay <= 0 {
-		return 0, errors.New("探测超时")
-	}
-	return data.Delay, nil
 }
 
 // WebBackendExists 判断指定 tag 是否来自静态、订阅、导入或动态组节点。
@@ -6957,29 +6641,6 @@ func referencedDynamicGroups(cfg Config) []DynamicGroupConfig {
 		addRef(rule.Outbound)
 	}
 	return result
-}
-
-// defaultDynamicGroup 返回 policy.default 指向的动态 group。
-//
-// 适用场景：日志触发只对当前 main 是 group 的情况生效。
-// 示例：policy.default=group-main -> main group 配置。
-func defaultDynamicGroup(cfg Config) (DynamicGroupConfig, bool) {
-	ref := SanitizeTag(cfg.Policy.Default)
-	if ref == "" {
-		return DynamicGroupConfig{}, false
-	}
-	for _, group := range cfg.Backend.Groups {
-		normalized := group
-		normalized.Key = SanitizeTag(group.Key)
-		if normalized.Key == "" || len(normalized.Members) == 0 {
-			continue
-		}
-		groupTag := RuntimeBackendTag("group", normalized.Key)
-		if ref == groupTag || ref == normalized.Key || ref == SanitizeTag(group.Name) {
-			return normalized, true
-		}
-	}
-	return DynamicGroupConfig{}, false
 }
 
 // newClashLogTracker 创建 Clash 日志连接归因缓存。

@@ -1550,6 +1550,17 @@ async function fetchConnections() {
     }
     const data = (await response.json()) as ConnectionsResponse
     connections.value = arrayOrEmpty(data.connections).map((item) => ({ ...item }))
+    // 只合并运行状态，保留未提交的成员、策略和主节点草稿。
+    for (const group of dynamicGroups.value) {
+      const status = data.groups?.[group.key]
+      if (!status) continue
+      group.best_member = status.best_member
+      group.best_tag = status.best_tag
+      group.current_member = status.current_member
+      group.current_tag = status.current_tag
+      group.updated_at = status.updated_at
+      group.results = status.results
+    }
     connectionsUpdatedAt.value = data.updated_at
     connectionUploadTotal.value = data.upload_total || 0
     connectionDownloadTotal.value = data.download_total || 0

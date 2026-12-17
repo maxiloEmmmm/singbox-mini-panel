@@ -206,6 +206,8 @@ export interface RouteCheckResult {
 
 /** 当前连接响应适用于连接流水页。 */
 export interface ConnectionsResponse {
+  /** 按组名区分的实时状态，不包含配置字段。 */
+  groups?: Record<string, Pick<DynamicGroup, 'best_member' | 'best_tag' | 'current_member' | 'current_tag' | 'updated_at' | 'results'>>
   /** 本次刷新时间。 */
   updated_at: string
   /** 当前连接数量。 */
