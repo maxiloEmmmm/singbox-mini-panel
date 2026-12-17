@@ -171,7 +171,7 @@ func (w *WebServer) applySavedConfig(ctx context.Context, before webConfigSnapsh
 		return a.stop()
 	}
 	if plan.Restart || job.Restart || !clashAPIReady() {
-		data, err := a.generateSingBoxConfigText(after)
+		data, err := a.generateSingBoxConfigText(after, true)
 		if err != nil {
 			return err
 		}
@@ -225,7 +225,7 @@ func (a *App) checkWebConfig(ctx context.Context, data string) (string, error) {
 		_ = file.Close()
 		return "", err
 	}
-	if err := file.Chmod(0644); err != nil {
+	if err := file.Chmod(0600); err != nil {
 		_ = file.Close()
 		return "", err
 	}
@@ -284,7 +284,7 @@ func (a *App) restoreWebDataPlane(ctx context.Context, previous []byte) error {
 	if err := a.stopSingBoxProcess(); err != nil {
 		return fmt.Errorf("停止候选配置失败: %w", err)
 	}
-	if err := writeAtomicFile(a.SingBoxConfig, previous, 0644); err != nil {
+	if err := writeAtomicFile(a.SingBoxConfig, previous, 0600); err != nil {
 		return fmt.Errorf("恢复旧配置失败: %w", err)
 	}
 	if ctx.Err() != nil {

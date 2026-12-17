@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"embed"
 	"encoding/base64"
@@ -307,7 +308,7 @@ type MixedUser struct {
 
 // UpdateConfig 表示更新配置，适用于已有代理下刷新规则。
 type UpdateConfig struct {
-	// Proxy 是更新使用的 HTTP 代理地址，空值表示直连。
+	// Proxy 是全局更新代理。代理更新订阅时留空跟随 current。
 	Proxy string `yaml:"proxy"`
 	// DNS 是更新下载使用的解析服务器，避免被本机异常 DNS 卡住。
 	DNS string `yaml:"dns"`
@@ -1470,6 +1471,8 @@ func cloneDynamicGroupStatus(item DynamicGroupStatus) DynamicGroupStatus {
 
 // Subscription 表示一个节点订阅地址。
 type Subscription struct {
+	// UpdateOutbound 是代理更新专用的出站 tag。空值沿用全局更新设置。
+	UpdateOutbound string `yaml:"update_outbound,omitempty" json:"update_outbound,omitempty"`
 	// Key 是订阅列表内唯一机器标识。
 	Key string `yaml:"key" json:"key"`
 	// Name 是订阅名称，用于日志和 tag 前缀。
@@ -1698,6 +1701,8 @@ type WebSetupRequest struct {
 
 // WebStateResponse 表示前端主页面需要的完整状态。
 type WebStateResponse struct {
+	// SubscriptionUpdate 只随手动刷新响应返回本次使用的出口。
+	SubscriptionUpdate *subscriptionUpdate `json:"subscription_update,omitempty"`
 	// Health 是当前探测状态。
 	Health WebHealthResponse `json:"health"`
 	// ConfigHash 是当前可编辑配置内容哈希。
@@ -1808,6 +1813,8 @@ type WebBackend struct {
 
 // WebSubscription 表示前端展示的订阅分组。
 type WebSubscription struct {
+	// UpdateOutbound 是该订阅指定的代理出口。
+	UpdateOutbound string `json:"update_outbound"`
 	// Key 是订阅机器标识。
 	Key string `json:"key"`
 	// Name 是订阅名称。
@@ -1956,7 +1963,7 @@ type WebApplyPlan struct {
 type WebSubscriptionUpdateRequest struct {
 	// Name 是要更新的订阅名称。
 	Name string `json:"name"`
-	// UseProxy 表示这次 Web 手动更新是否强制使用 update.proxy。
+	// UseProxy 允许这次更新使用订阅出口或默认代理。
 	UseProxy bool `json:"use_proxy"`
 }
 
@@ -2464,6 +2471,7 @@ backend:
     #   enabled: true
     #   user_agent: sing-box/1.13.12
     #   default: jp-hy2
+    #   update_outbound: group-home
 
 inbound:
   mode: tun
@@ -2548,11 +2556,11 @@ func (a *App) Render() error {
 func (a *App) GenerateSingBoxConfigText(cfg Config) (string, error) {
 	return a.generateSingBoxConfigText(webConfigSnapshot{
 		Config: cfg, ForceDirect: readOptionalText(a.ForceDirectPath), ForceProxy: readOptionalText(a.ForceProxyPath),
-	})
+	}, false)
 }
 
 // generateSingBoxConfigText 使用配置快照和本地缓存生成 JSON。示例：TUN 配置 -> 带 tun-in 的 JSON。
-func (a *App) generateSingBoxConfigText(snapshot webConfigSnapshot) (string, error) {
+func (a *App) generateSingBoxConfigText(snapshot webConfigSnapshot, runtime bool) (string, error) {
 	cfg := snapshot.Config
 	backends, err := a.resolveBackends(&cfg, false, true)
 	if err != nil {
@@ -2570,12 +2578,22 @@ func (a *App) generateSingBoxConfigText(snapshot webConfigSnapshot) (string, err
 	if err != nil {
 		return "", err
 	}
-	data, err := json.MarshalIndent(doc, "", "  ")
+	data, err := a.marshalSingBoxConfig(doc, cfg, backends, runtime)
 	if err != nil {
 		return "", err
 	}
 	data = append(data, '\n')
 	return string(data), nil
+}
+
+// marshalSingBoxConfig 区分运行配置与面板预览。示例：启用代理更新时为首次添加订阅预备入口。
+func (a *App) marshalSingBoxConfig(doc map[string]any, cfg Config, backends []ProxyBackend, runtime bool) ([]byte, error) {
+	if runtime && (len(cfg.Backend.Subscription) > 0 || cfg.Update.SubscriptionUseProxy) {
+		if err := a.addSubscriptionGateway(doc, backends); err != nil {
+			return nil, err
+		}
+	}
+	return json.MarshalIndent(doc, "", "  ")
 }
 
 // render 读取配置并生成 sing-box 配置文件，可选择是否补齐缺失缓存。
@@ -2607,19 +2625,11 @@ func (a *App) render(ensureMissing bool) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(doc, "", "  ")
+	data, err := a.marshalSingBoxConfig(doc, cfg, backends, true)
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	if err := os.MkdirAll(filepath.Dir(a.SingBoxConfig), 0755); err != nil {
-		return err
-	}
-	tmp := a.SingBoxConfig + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, a.SingBoxConfig); err != nil {
+	if err := writeAtomicFile(a.SingBoxConfig, append(data, '\n'), 0600); err != nil {
 		return err
 	}
 	a.Logger.Info("sing-box 配置渲染完成 path=%s", a.SingBoxConfig)
@@ -3636,44 +3646,32 @@ func (a *App) UpdateSubscriptionCaches(cfg *Config, missingOnly bool) error {
 	return errors.Join(updateErrors...)
 }
 
-// FetchAndCacheSubscription 下载订阅并保存缓存，失败时不会覆盖旧缓存。
+// FetchAndCacheSubscription 按自动更新开关拉取订阅。示例：关闭代理 -> 直连。
 func (a *App) FetchAndCacheSubscription(cfg *Config, sub Subscription) ([]ProxyBackend, error) {
-	return a.FetchAndCacheSubscriptionForWeb(cfg, sub, cfg.Update.SubscriptionUseProxy)
+	result, err := a.updateSubscription(context.Background(), cfg, sub, cfg.Update.SubscriptionUseProxy)
+	return result.nodes, err
 }
 
-// FetchAndCacheSubscriptionForWeb 按 Web 按钮语义下载订阅，不读取自动更新开关。
-func (a *App) FetchAndCacheSubscriptionForWeb(cfg *Config, sub Subscription, useProxy bool) ([]ProxyBackend, error) {
-	client, err := subscriptionHTTPClient(*cfg, useProxy)
+// updateSubscription 先下载再提交，提交只执行一次。示例：回退成功 -> 只保存回退所得的节点。
+func (a *App) updateSubscription(ctx context.Context, cfg *Config, sub Subscription, useProxy bool) (subscriptionUpdate, error) {
+	result, err := a.downloadSubscription(ctx, *cfg, sub, useProxy)
 	if err != nil {
-		return nil, err
+		return subscriptionUpdate{}, err
 	}
-	defer client.CloseIdleConnections()
-	mode := "直连"
-	if useProxy {
-		mode = "代理"
-	}
-	return a.fetchAndCacheSubscription(cfg, sub, mode, client)
-}
-
-// fetchAndCacheSubscription 下载订阅并保存缓存。示例：订阅更新 -> 缓存新节点并清理旧引用。
-func (a *App) fetchAndCacheSubscription(cfg *Config, sub Subscription, mode string, client *http.Client) ([]ProxyBackend, error) {
-	a.Logger.Info("开始更新订阅 name=%s mode=%s", sub.Name, mode)
-	nodes, skipped, failed, err := FetchSubscription(client, sub)
-	if err != nil {
-		return nil, err
-	}
-	a.Logger.Info("订阅解析完成 name=%s nodes=%d skipped=%d failed=%d", sub.Name, len(nodes), skipped, failed)
-
+	nodes := result.nodes
 	// 下载期间允许保存新配置，提交时只处理仍指向同一来源的订阅。
 	a.ConfigMutex.Lock()
 	defer a.ConfigMutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return subscriptionUpdate{}, err
+	}
 	latest, err := a.LoadConfig()
 	if err != nil {
-		return nil, err
+		return subscriptionUpdate{}, err
 	}
 	current, exists := findSubscription(latest, sub.Key)
-	if !exists || !sameSubscriptionFetchSource(current, sub) {
-		return nil, fmt.Errorf("订阅 %s 在下载期间已变更", sub.Key)
+	if !exists || !sameSubscriptionFetchSource(current, sub) || current.UpdateOutbound != sub.UpdateOutbound {
+		return subscriptionUpdate{}, fmt.Errorf("订阅 %s 在下载期间已变更", sub.Key)
 	}
 	oldNodes, oldCacheErr := a.LoadSubscriptionCache(sub.Key)
 	nextCfg := latest
@@ -3683,15 +3681,15 @@ func (a *App) fetchAndCacheSubscription(cfg *Config, sub Subscription, mode stri
 	}
 	changed, err := a.SaveSubscriptionCache(sub.Key, nodes)
 	if err != nil {
-		return nil, err
+		return subscriptionUpdate{}, err
 	}
 	if report.Changed {
 		if err := SaveConfig(a.ConfigPath, nextCfg); err != nil {
 			_, restoreErr := a.SaveSubscriptionCache(sub.Key, oldNodes)
 			if restoreErr != nil {
-				return nil, errors.Join(err, fmt.Errorf("恢复旧订阅缓存失败: %w", restoreErr))
+				return subscriptionUpdate{}, errors.Join(err, fmt.Errorf("恢复旧订阅缓存失败: %w", restoreErr))
 			}
-			return nil, err
+			return subscriptionUpdate{}, err
 		}
 		a.primaryWarningStore().Record(report.MissingPrimaries)
 	}
@@ -3699,7 +3697,8 @@ func (a *App) fetchAndCacheSubscription(cfg *Config, sub Subscription, mode stri
 	if !changed {
 		a.Logger.Info("订阅缓存无变化，跳过写入 name=%s", sub.Name)
 	}
-	return nodes, nil
+	result.changed = changed || report.Changed
+	return result, nil
 }
 
 // UpdateChangedSubscriptions 更新新增或修改过的订阅缓存。
@@ -3744,6 +3743,7 @@ func (a *App) subscriptionFetchUnchangedWithCache(left Subscription, right Subsc
 // sameSubscriptionConfig 判断订阅配置是否没有变化。
 func sameSubscriptionConfig(left Subscription, right Subscription) bool {
 	return left.Key == right.Key &&
+		left.UpdateOutbound == right.UpdateOutbound &&
 		left.Name == right.Name &&
 		left.URL == right.URL &&
 		left.Enabled == right.Enabled &&
@@ -3980,7 +3980,7 @@ func (w *WebServer) handleSubscriptionUpdate(rw http.ResponseWriter, req *http.R
 		writeJSON(rw, http.StatusNotFound, map[string]string{"error": "subscription not found"})
 		return
 	}
-	_, err = w.App.FetchAndCacheSubscriptionForWeb(&cfg, sub, body.UseProxy)
+	result, err := w.App.updateSubscription(req.Context(), &cfg, sub, body.UseProxy)
 	if err != nil {
 		writeJSON(rw, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -3988,15 +3988,18 @@ func (w *WebServer) handleSubscriptionUpdate(rw http.ResponseWriter, req *http.R
 	if err := SaveRuntimeState(RuntimeState{LastUpdateSuccess: time.Now().Format(time.RFC3339)}); err != nil {
 		w.App.Logger.Warn("运行状态写入失败 err=%v", err)
 	}
-	if err := w.queueCurrentConfig(); err != nil {
-		writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+	if result.changed {
+		if err := w.queueCurrentConfig(); err != nil {
+			writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	state, err := w.App.BuildWebState()
 	if err != nil {
 		writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	state.SubscriptionUpdate = &result
 	writeJSON(rw, http.StatusOK, state)
 }
 
@@ -4251,13 +4254,14 @@ func (a *App) buildWebState(includeRuntime bool) (WebStateResponse, error) {
 	subscriptions := make([]WebSubscription, 0, len(cfg.Backend.Subscription))
 	for _, sub := range cfg.Backend.Subscription {
 		group := WebSubscription{
-			Key:       sub.Key,
-			Name:      sub.Name,
-			Enabled:   sub.Enabled,
-			URL:       sub.URL,
-			UserAgent: sub.UserAgent,
-			Default:   sub.Default,
-			Nodes:     make([]WebBackend, 0),
+			UpdateOutbound: sub.UpdateOutbound,
+			Key:            sub.Key,
+			Name:           sub.Name,
+			Enabled:        sub.Enabled,
+			URL:            sub.URL,
+			UserAgent:      sub.UserAgent,
+			Default:        sub.Default,
+			Nodes:          make([]WebBackend, 0),
 		}
 		// 触发条件：用户手动更新了未启用订阅。
 		// 不能直接沿用运行配置过滤，因为前端需要展示缓存结果。
@@ -4670,6 +4674,11 @@ func (a *App) SaveWebState(req WebSaveRequest) error {
 		return err
 	}
 	cfg.Backend.Groups = groups
+	for _, sub := range subscriptions {
+		if sub.UpdateOutbound != "" && !a.WebBackendExists(cfg, sub.UpdateOutbound) {
+			return fmt.Errorf("订阅 %s 的更新出口不存在: %s", sub.Key, sub.UpdateOutbound)
+		}
+	}
 	if err := a.ValidateStaticDetours(cfg); err != nil {
 		return err
 	}
@@ -4723,6 +4732,10 @@ func BuildWebApplyPlan(before Config, beforeForceProxy string, beforeForceDirect
 		return plan
 	}
 	plan.Restart = false
+	// 只修改订阅出口，无需同步全局选择，更不能关闭现有业务连接。
+	if reflect.DeepEqual(DesiredSelectorSwitches(before), plan.SelectorSwitches) && !reflect.DeepEqual(before.Backend.Subscription, after.Backend.Subscription) {
+		plan.SelectorSwitches = nil
+	}
 	return plan
 }
 
@@ -4759,9 +4772,38 @@ func (a *App) SyncSelectorSwitches(switches map[string]string) error {
 	return nil
 }
 
-// normalizeHotComparableConfig 清空允许热切的字段后用于结构比较。
+// nonEmptyList 将回写 YAML 产生的空列表按缺省值比较。示例：[] -> nil。
+func nonEmptyList[T any](items []T) []T {
+	if len(items) == 0 {
+		return nil
+	}
+	return items
+}
+
+// normalizeHotComparableConfig 按运行语义比较。示例：订阅只改更新出口 -> 无需重启。
 func normalizeHotComparableConfig(cfg Config) Config {
+	// YAML 首次回写后，省略的列表会变成 []，未命名的静态节点会显示 key。
+	cfg.Inbound.Tun.RouteExcludeAddress = nonEmptyList(cfg.Inbound.Tun.RouteExcludeAddress)
+	cfg.Inbound.Tun.RouteExcludeAddressSet = nonEmptyList(cfg.Inbound.Tun.RouteExcludeAddressSet)
+	cfg.Inbound.Mixed.Users = nonEmptyList(cfg.Inbound.Mixed.Users)
+	cfg.Backend.Imports = nonEmptyList(cfg.Backend.Imports)
+	cfg.Backend.Groups = nonEmptyList(cfg.Backend.Groups)
+	cfg.Policy.Overrides = nonEmptyList(cfg.Policy.Overrides)
+	cfg.Policy.Fallback = nonEmptyList(cfg.Policy.Fallback)
+	cfg.Backend.Static = append([]StaticBackend(nil), cfg.Backend.Static...)
+	for i := range cfg.Backend.Static {
+		if cfg.Backend.Static[i].Name == "" {
+			cfg.Backend.Static[i].Name = cfg.Backend.Static[i].Key
+		}
+	}
+	// 规则集在同一条匹配规则内取并集，顺序不改变语义。
+	cfg.GeoFiles.ProxyRuleSets = append([]string(nil), cfg.GeoFiles.ProxyRuleSets...)
+	sort.Strings(cfg.GeoFiles.ProxyRuleSets)
 	cfg.Policy.Default = ""
+	cfg.Backend.Subscription = append([]Subscription(nil), cfg.Backend.Subscription...)
+	for i := range cfg.Backend.Subscription {
+		cfg.Backend.Subscription[i].UpdateOutbound = ""
+	}
 	cfg.Policy.DynamicOutbound = append([]DynamicOutboundRule(nil), cfg.Policy.DynamicOutbound...)
 	for i := range cfg.Policy.DynamicOutbound {
 		cfg.Policy.DynamicOutbound[i].Outbound = ""
@@ -5410,6 +5452,11 @@ func backendReferenceBlockers(cfg Config, tags []string, refs []string) []string
 			blockers = append(blockers, fmt.Sprintf("动态组 %s 主节点 %s", group.Key, group.Primary))
 		}
 	}
+	for _, sub := range cfg.Backend.Subscription {
+		if tagSet[sub.UpdateOutbound] {
+			blockers = append(blockers, fmt.Sprintf("订阅 %s 更新出口 %s", sub.Key, sub.UpdateOutbound))
+		}
+	}
 	for _, rule := range cfg.Policy.DynamicOutbound {
 		if tagSet[rule.Outbound] {
 			blockers = append(blockers, fmt.Sprintf("动态出口 %s -> %s", rule.Match, rule.Outbound))
@@ -5864,6 +5911,7 @@ func NormalizeSubscriptionsForSave(subscriptions []Subscription) ([]Subscription
 			sub.UserAgent = defaultSubscriptionUA
 		}
 		sub.Default = SanitizeTag(sub.Default)
+		sub.UpdateOutbound = SanitizeTag(sub.UpdateOutbound)
 		seen[sub.Key] = true
 		result = append(result, sub)
 	}
@@ -6100,16 +6148,26 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-// writeAtomicFile 原子替换文件，适用于配置和规则写入。
+// writeAtomicFile 在同一目录中安全替换文件。示例：并发更新运行状态 -> 独立临时文件、原子发布。
 func writeAtomicFile(path string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	// 不复用遗留的 .tmp，避免私有配置继承旧文件的公开权限。
+	file, err := os.OpenFile(path+"."+rand.Text()+".tmp", os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(file.Name())
+	_, err = file.Write(data)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }
 
 // writeFileIfChanged 只在内容变化时写入文件，适用于闪存缓存文件。
@@ -6652,6 +6710,9 @@ func referencedDynamicGroups(cfg Config) []DynamicGroupConfig {
 		result = append(result, group)
 	}
 	addRef(cfg.Policy.Default)
+	for _, sub := range cfg.Backend.Subscription {
+		addRef(sub.UpdateOutbound)
+	}
 	for _, rule := range cfg.Policy.DynamicOutbound {
 		// 触发条件：动态出口规则指向 group。
 		// 不能只探测当前出口，否则被规则引用的 group 永远没有择优结果。
@@ -7073,14 +7134,15 @@ func BuildInbounds(cfg InboundConfig) []map[string]any {
 	inbounds := make([]map[string]any, 0, 2)
 	if cfg.Mode != "mixed" {
 		tunInbound := map[string]any{
-			"type":           "tun",
-			"tag":            "tun-in",
-			"interface_name": "sbox0",
-			"address":        []string{"172.19.0.1/30"},
-			"auto_route":     true,
-			"auto_redirect":  true,
-			"strict_route":   true,
-			"stack":          "mixed",
+			"type":                      "tun",
+			"tag":                       "tun-in",
+			"interface_name":            "sbox0",
+			"address":                   []string{"172.19.0.1/30"},
+			"auto_route":                true,
+			"auto_redirect":             true,
+			"auto_redirect_output_mark": tunOutputMark,
+			"strict_route":              true,
+			"stack":                     "mixed",
 		}
 		if len(cfg.Tun.RouteExcludeAddress) > 0 {
 			tunInbound["route_exclude_address"] = append([]string(nil), cfg.Tun.RouteExcludeAddress...)
@@ -7598,6 +7660,7 @@ func MergeConfigDefaults(cfg *Config) {
 	seenSubscriptions := map[string]int{}
 	for i := range cfg.Backend.Subscription {
 		key := SanitizeTag(firstNonEmpty(cfg.Backend.Subscription[i].Key, cfg.Backend.Subscription[i].Name))
+		cfg.Backend.Subscription[i].UpdateOutbound = SanitizeTag(cfg.Backend.Subscription[i].UpdateOutbound)
 		cfg.Backend.Subscription[i].Key = UniqueScopedKey(key, seenSubscriptions, fmt.Sprintf("sub-%d", i+1))
 		if cfg.Backend.Subscription[i].Name == "" {
 			cfg.Backend.Subscription[i].Name = cfg.Backend.Subscription[i].Key
@@ -7655,9 +7718,14 @@ func ParseLocalRules(r io.Reader) ([]LocalRule, error) {
 	return rules, scanner.Err()
 }
 
-// FetchSubscription 下载并解析订阅，只保留 HY2、VMess、SS、Trojan、AnyTLS、SOCKS5 和 HTTP。
+// FetchSubscription 下载并解析订阅。示例：无请求上下文的调用 -> 由客户端控制超时。
 func FetchSubscription(client *http.Client, sub Subscription) ([]ProxyBackend, int, int, error) {
-	req, err := http.NewRequest(http.MethodGet, sub.URL, nil)
+	return fetchSubscription(context.Background(), client, sub)
+}
+
+// fetchSubscription 让取消传播到订阅请求和重定向。示例：用户中断更新 -> 终止在途下载。
+func fetchSubscription(ctx context.Context, client *http.Client, sub Subscription) ([]ProxyBackend, int, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sub.URL, nil)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -8816,69 +8884,6 @@ func (a *App) updateGeoFiles(cfg UpdateConfig, missingOnly bool) error {
 	return nil
 }
 
-// subscriptionHTTPClient 为一次订阅下载选择独立客户端。
-// 示例：显式代理为空且 mixed 已启用 -> 使用本机 mixed 入口。
-func subscriptionHTTPClient(cfg Config, useProxy bool) (*http.Client, error) {
-	proxy := ""
-	if useProxy {
-		nextProxy, err := subscriptionProxy(cfg)
-		if err != nil {
-			return nil, err
-		}
-		proxy = nextProxy
-	}
-	return NewHTTPClientNoEnvProxy(defaultTimeout, proxy, cfg.Update.DNS), nil
-}
-
-// subscriptionProxy 返回订阅更新应使用的代理入口。
-// 示例：update.proxy 为空且 mixed 端口为 10808 -> http://127.0.0.1:10808。
-func subscriptionProxy(cfg Config) (string, error) {
-	configuredProxy := strings.TrimSpace(cfg.Update.Proxy)
-	if configuredProxy != "" {
-		if err := validateProxyURL(configuredProxy); err != nil {
-			return "", err
-		}
-		return configuredProxy, nil
-	}
-	if cfg.Inbound.Mode != "mixed" && cfg.Inbound.Mode != "both" {
-		return "", errors.New("已启用代理更新，但 update.proxy 为空且 mixed 入口未启用")
-	}
-	if cfg.Inbound.Mixed.Port <= 0 {
-		return "", fmt.Errorf("mixed 入口端口非法，不能执行走代理更新")
-	}
-	host := mixedProxyHost(cfg.Inbound.Mixed.Listen)
-	u := url.URL{
-		Scheme: "http",
-		Host:   net.JoinHostPort(host, strconv.Itoa(cfg.Inbound.Mixed.Port)),
-	}
-	if len(cfg.Inbound.Mixed.Users) > 0 {
-		user := cfg.Inbound.Mixed.Users[0]
-		u.User = url.UserPassword(user.Username, user.Password)
-	}
-	return u.String(), nil
-}
-
-// validateProxyURL 检查显式代理地址是否可被 HTTP client 使用。
-func validateProxyURL(proxy string) error {
-	proxyURL, err := url.Parse(proxy)
-	if err != nil {
-		return fmt.Errorf("update.proxy 无效: %w", err)
-	}
-	if proxyURL.Scheme == "" || proxyURL.Host == "" {
-		return fmt.Errorf("update.proxy 必须包含协议和主机，例如 http://127.0.0.1:7890")
-	}
-	return nil
-}
-
-// mixedProxyHost 返回后端进程访问本机 mixed 入站时应使用的地址。
-func mixedProxyHost(listen string) string {
-	listen = strings.TrimSpace(listen)
-	if listen == "" || listen == "0.0.0.0" || listen == "::" || listen == "[::]" {
-		return "127.0.0.1"
-	}
-	return strings.Trim(listen, "[]")
-}
-
 // NewHTTPClient 创建带连接复用的 HTTP 客户端。
 func NewHTTPClient(timeout time.Duration, proxyAddr string, dnsServer string) *http.Client {
 	proxy := http.ProxyFromEnvironment
@@ -8887,72 +8892,23 @@ func NewHTTPClient(timeout time.Duration, proxyAddr string, dnsServer string) *h
 			proxy = http.ProxyURL(proxyURL)
 		}
 	}
+	return newUpdateHTTPClient(timeout, dnsServer, proxy, false)
+}
+
+// newUpdateHTTPClient 统一设置解析器和传输层。示例：直连更新 -> DNS 与 HTTPS 都绕过 TUN。
+func newUpdateHTTPClient(timeout time.Duration, dnsServer string, proxy func(*http.Request) (*url.URL, error), direct bool) *http.Client {
 	if dnsServer == "" {
 		dnsServer = defaultUpdateDNS
 	}
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network string, address string) (net.Conn, error) {
-			dialer := net.Dialer{Timeout: 5 * time.Second}
-			// 触发条件：OpenWrt 本机 DNS 被 sing-box 或旧配置占用时。
-			// 不能直接使用系统 resolver，否则更新会卡在 127.0.0.1 或 ::1。
-			// 防止 geofiles 和订阅更新失败后覆盖现有可用缓存。
-			return dialer.DialContext(ctx, "udp", dnsServer)
-		},
+	dnsDialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	if direct {
+		dnsDialer.Control = markSubscriptionSocket
+		dialer.Control = markSubscriptionSocket
 	}
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Resolver:  resolver,
-	}
-	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy:               proxy,
-			DialContext:         dialer.DialContext,
-			MaxIdleConns:        16,
-			MaxIdleConnsPerHost: 4,
-			IdleConnTimeout:     90 * time.Second,
-		},
-	}
-}
-
-// NewHTTPClientNoEnvProxy 创建不读取环境代理的客户端，适用于显式直连语义。
-func NewHTTPClientNoEnvProxy(timeout time.Duration, proxyAddr string, dnsServer string) *http.Client {
-	proxy := func(*http.Request) (*url.URL, error) {
-		// 触发条件：Web 手动点击“不走代理”刷新订阅。
-		// 不能直接使用 http.ProxyFromEnvironment，否则环境变量会劫持直连语义。
-		// 防止用户明确直连时仍被 HTTP_PROXY/HTTPS_PROXY 转发。
-		return nil, nil
-	}
-	if proxyAddr != "" {
-		if proxyURL, err := url.Parse(proxyAddr); err == nil {
-			proxy = http.ProxyURL(proxyURL)
-		}
-	}
-	return NewHTTPClientWithProxy(timeout, dnsServer, proxy)
-}
-
-// NewHTTPClientWithProxy 创建指定 Proxy 函数的 HTTP 客户端。
-func NewHTTPClientWithProxy(timeout time.Duration, dnsServer string, proxy func(*http.Request) (*url.URL, error)) *http.Client {
-	if dnsServer == "" {
-		dnsServer = defaultUpdateDNS
-	}
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network string, address string) (net.Conn, error) {
-			dialer := net.Dialer{Timeout: 5 * time.Second}
-			// 触发条件：OpenWrt 本机 DNS 被 sing-box 或旧配置占用时。
-			// 不能直接使用系统 resolver，否则更新会卡在 127.0.0.1 或 ::1。
-			// 防止 geofiles 和订阅更新失败后覆盖现有可用缓存。
-			return dialer.DialContext(ctx, "udp", dnsServer)
-		},
-	}
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Resolver:  resolver,
-	}
+	dialer.Resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dnsDialer.DialContext(ctx, network, dnsServer)
+	}}
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
@@ -9059,6 +9015,8 @@ func applySubscriptionValue(s *Subscription, key string, value string) {
 	switch key {
 	case "name":
 		s.Name = value
+	case "update_outbound":
+		s.UpdateOutbound = SanitizeTag(value)
 	case "url":
 		s.URL = value
 	case "enabled":

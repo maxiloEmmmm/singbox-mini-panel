@@ -26,6 +26,7 @@ export function cloneStaticNodes(nodes: BackendNode[] | null | undefined) {
 export function cloneSubscriptions(items: SubscriptionGroup[] | null | undefined) {
   return arrayOrEmpty(items).map((item) => ({
     ...item,
+    update_outbound: item.update_outbound || '',
     nodes: arrayOrEmpty(item.nodes).map((node) => ({ ...node })),
   }))
 }
@@ -79,6 +80,7 @@ export function serializeSubscriptions(items: SubscriptionGroup[]) {
     url: item.url,
     enabled: item.enabled,
     user_agent: item.user_agent,
+    update_outbound: item.update_outbound || '',
   })))
 }
 
@@ -228,6 +230,7 @@ export function emptySubscriptionForm(): SubscriptionForm {
     url: '',
     enabled: true,
     user_agent: 'sing-box/1.13.12',
+    update_outbound: '',
   }
 }
 
@@ -282,6 +285,7 @@ export function subscriptionFormFromItem(item: SubscriptionGroup): SubscriptionF
     url: item.url,
     enabled: item.enabled,
     user_agent: item.user_agent,
+    update_outbound: item.update_outbound || '',
   }
 }
 

@@ -117,13 +117,14 @@ const activeMemberSourceKey = ref('static')
 const activeOutboundSourceKey = ref('static')
 const activeDetourSourceKey = ref('static')
 const memberModalOpen = ref(false)
-const outboundModalOpen = ref(false)
+const outboundPicker = ref<'subscription' | 'dynamic' | ''>('')
 const staticDetourModalOpen = ref(false)
 const saving = ref(false)
 const setupSaving = ref(false)
 const probing = ref(true)
 const loading = ref(true)
-const updatingSubscription = ref('')
+const updatingSubscriptions = ref(new Map<string, boolean>())
+const subscriptionResults = ref(new Map<string, NonNullable<PanelState['subscription_update']>>())
 const importingNodes = ref(false)
 const probingGroup = ref('')
 const probingNode = ref('')
@@ -521,7 +522,10 @@ function applyPanelState(nextPanel: PanelState) {
   if (selectedOverrideIndex.value >= overrides.value.length) {
     selectedOverrideIndex.value = Math.max(overrides.value.length - 1, 0)
   }
-  activeNodeTab.value = tabKeyForOutbound(selectedTag.value)
+  // 首屏定位当前出口，更新订阅时保留正在查看的标签页。
+  if (!nextPanel.subscription_update && !subscriptions.value.some(sub => sub.key === activeNodeTab.value)) {
+    activeNodeTab.value = tabKeyForOutbound(selectedTag.value)
+  }
   if (!outboundSourceGroups.value.some((group) => group.key === activeOutboundSourceKey.value)) {
     activeOutboundSourceKey.value = outboundSourceGroups.value[0]?.key || 'static'
   }
@@ -798,12 +802,18 @@ function saveSubscriptionDraft() {
     url: item.url.trim(),
     enabled: item.enabled,
     user_agent: item.user_agent.trim() || 'sing-box/1.13.12',
+    default: previous?.default,
+    update_outbound: item.update_outbound,
     nodes,
     error: previous?.error,
   }
   if (subscriptionEditingKey.value) {
     if (subscriptionEditingKey.value !== key) {
       replaceSubscriptionReferences(subscriptionEditingKey.value, key, previous?.nodes)
+      const renamed = previous?.nodes.find((node) => node.tag === next.update_outbound)
+      if (renamed) {
+        next.update_outbound = `sub-${key}-${renamed.key}`
+      }
     }
     subscriptions.value = subscriptions.value.map((sub) => (sub.key === subscriptionEditingKey.value ? next : sub))
   } else {
@@ -913,6 +923,15 @@ function replaceBackendReferences(oldTag: string, newTag: string, oldRef: string
     ...rule,
     outbound: rule.outbound === oldTag ? newTag : rule.outbound,
   }))
+  replaceSubscriptionOutbound(oldTag, newTag)
+}
+
+// 重命名节点时同步订阅出口。示例：group-old -> group-home。
+function replaceSubscriptionOutbound(oldTag: string, newTag: string) {
+  if (!oldTag) return
+  for (const sub of subscriptions.value) {
+    if (sub.update_outbound === oldTag) sub.update_outbound = newTag
+  }
 }
 
 // 适用场景：重命名订阅 key 时同步临时引用。
@@ -932,7 +951,7 @@ function removeSubscription(subscription: SubscriptionGroup) {
   const nodes = arrayOrEmpty(subscription.nodes)
   const refs = nodes.map((node) => `sub.${subscription.key}.${node.key}`)
   const tags = nodes.map((node) => node.tag)
-  const blockers = localBackendBlockers(tags, refs)
+  const blockers = localBackendBlockers(tags, refs, subscription.key)
   if (blockers.length > 0) {
     pageError.value = `不能删除，仍被引用: ${blockers.join('；')}`
     return
@@ -944,7 +963,7 @@ function removeSubscription(subscription: SubscriptionGroup) {
 }
 
 // 适用场景：查找本地临时配置里仍引用某 backend 的位置。
-function localBackendBlockers(tags: string | string[], refs: string | string[]) {
+function localBackendBlockers(tags: string | string[], refs: string | string[], removingSubscription?: string) {
   const tagSet = new Set(Array.isArray(tags) ? tags : [tags])
   const refSet = new Set(Array.isArray(refs) ? refs : [refs])
   const blockers: string[] = []
@@ -959,6 +978,11 @@ function localBackendBlockers(tags: string | string[], refs: string | string[]) 
     }
     if (refSet.has(group.primary)) {
       blockers.push(`动态组 ${group.key} 主节点 ${group.primary}`)
+    }
+  }
+  for (const sub of subscriptions.value) {
+    if (sub.key !== removingSubscription && tagSet.has(sub.update_outbound)) {
+      blockers.push(`订阅 ${sub.name} 的更新出口`)
     }
   }
   for (const rule of dynamicOutbound.value) {
@@ -1029,6 +1053,7 @@ function cancelDynamicGroupEdit() {
   const originalKey = editingOriginalDynamicGroupKey.value || group.key
   const saved = savedDynamicGroups.value.find((item) => item.key === originalKey)
   if (saved) {
+    replaceSubscriptionOutbound(group.tag, saved.tag)
     dynamicGroups.value = dynamicGroups.value.map((item) =>
       item.key === group.key ? cloneDynamicGroups([saved])[0] : item,
     )
@@ -1108,6 +1133,7 @@ function updateSelectedDynamicGroupKey(value: string) {
     ...rule,
     outbound: rule.outbound === oldTag ? group.tag : rule.outbound,
   }))
+  replaceSubscriptionOutbound(oldTag, group.tag)
 }
 
 // 适用场景：切换动态组成员引用。
@@ -1268,13 +1294,26 @@ function updateSelectedDynamicOutboundMatch(value: string) {
   rule.match = value
 }
 
-// 适用场景：选择当前动态出口规则的目标 backend。
-function selectDynamicOutboundTarget(tag: string) {
-  const rule = selectedDynamicOutboundRule.value
-  if (!rule) {
-    return
+// 复用现有出口列表，打开时定位已选节点所属来源。示例：group-home -> 动态。
+function openOutboundPicker(target: 'dynamic' | 'subscription') {
+  outboundPicker.value = target
+  activeOutboundSourceKey.value = outboundSourceGroups.value.find((source) =>
+    source.nodes.some((node) => node.ref === pickedOutbound.value),
+  )?.key || outboundSourceGroups.value[0]?.key || 'static'
+}
+
+const pickedOutbound = computed(() => outboundPicker.value === 'subscription'
+  ? subscriptionForm.value.update_outbound
+  : selectedDynamicOutboundRule.value?.outbound)
+
+// 只修改发起选择的草稿。示例：订阅选择 group-home -> 动态出口规则不变。
+function selectOutboundTarget(tag: string) {
+  if (outboundPicker.value === 'subscription') {
+    subscriptionForm.value.update_outbound = tag
+  } else if (selectedDynamicOutboundRule.value) {
+    selectedDynamicOutboundRule.value.outbound = tag
   }
-  rule.outbound = tag
+  outboundPicker.value = ''
 }
 
 // 适用场景：展示动态出口规则目标名称。
@@ -1974,6 +2013,8 @@ async function saveAll(confirmOverwrite: boolean | Event = false) {
           url: subscription.url,
           enabled: subscription.enabled,
           user_agent: subscription.user_agent,
+          default: subscription.default,
+          update_outbound: subscription.update_outbound,
         })),
         imports: importedGroups.value.map((group) => ({
           key: group.key,
@@ -2087,14 +2128,27 @@ function routeDecisionColor(result: RouteCheckResult | null) {
   return 'purple'
 }
 
-// 适用场景：生成订阅更新按钮 loading key。
-function subscriptionUpdateKey(name: string, useProxy: boolean) {
-  return `${name}:${useProxy ? 'proxy' : 'direct'}`
+// 按已保存的配置说明更新路径。示例：未选择出口 -> 跟随默认代理。
+function subscriptionOutboundLabel(name: string) {
+  const saved = savedSubscriptions.value.find((sub) => sub.key === name)
+  if (!saved) return '待保存'
+  return saved.update_outbound ? outboundLabel(saved.update_outbound) : '默认代理'
+}
+
+// 展示最近一次手动请求的结果。示例：指定出口失败 -> 已回退到 current。
+function subscriptionOutcome(name: string) {
+  const result = subscriptionResults.value.get(name)
+  if (!result) return ''
+  if (result.fallback) return '已回退到 current'
+  if (result.outbound === 'direct') return '本次直连'
+  if (result.outbound === 'update.proxy') return '本次使用全局代理'
+  return `本次使用 ${outboundLabel(result.outbound)}`
 }
 
 // 适用场景：刷新单个订阅缓存，代理语义由按钮明确指定。
 async function updateSubscription(name: string, useProxy: boolean) {
-  updatingSubscription.value = subscriptionUpdateKey(name, useProxy)
+  updatingSubscriptions.value.set(name, useProxy)
+  subscriptionResults.value.delete(name)
   pageError.value = ''
   try {
     const response = await fetch('/api/subscription/update', {
@@ -2105,11 +2159,23 @@ async function updateSubscription(name: string, useProxy: boolean) {
     if (!response.ok) {
       throw new Error(await readError(response))
     }
-    applyPanelState(await response.json())
+    const next: PanelState = await response.json()
+    if (next.subscription_update) subscriptionResults.value.set(name, next.subscription_update)
+    // 后台下载期间可能有未保存的编辑。只更新缓存，保留草稿和冲突检测用的原哈希。
+    if (hasChanges.value) {
+      const refreshed = next.subscriptions.find(sub => sub.key === name)
+      const draft = subscriptions.value.find(sub => sub.key === name)
+      if (draft && refreshed) {
+        draft.nodes = refreshed.nodes
+        draft.error = refreshed.error
+      }
+    } else {
+      applyPanelState(next)
+    }
   } catch (error) {
     pageError.value = error instanceof Error ? error.message : String(error)
   } finally {
-    updatingSubscription.value = ''
+    updatingSubscriptions.value.delete(name)
   }
 }
 
@@ -2472,16 +2538,16 @@ onUnmounted(() => {
                 <div class="toolbar-actions">
                   <a-button
                     size="small"
-                    :loading="updatingSubscription === subscriptionUpdateKey(subscription.key, true)"
-                    :disabled="updatingSubscription.startsWith(`${subscription.key}:`)"
+                    :loading="updatingSubscriptions.get(subscription.key) === true"
+                    :disabled="updatingSubscriptions.has(subscription.key)"
                     @click="updateSubscription(subscription.key, true)"
                   >
                     更新
                   </a-button>
                   <a-button
                     size="small"
-                    :loading="updatingSubscription === subscriptionUpdateKey(subscription.key, false)"
-                    :disabled="updatingSubscription.startsWith(`${subscription.key}:`)"
+                    :loading="updatingSubscriptions.get(subscription.key) === false"
+                    :disabled="updatingSubscriptions.has(subscription.key)"
                     @click="updateSubscription(subscription.key, false)"
                   >
                     更新不走代理
@@ -2497,6 +2563,12 @@ onUnmounted(() => {
                     探测
                   </a-button>
                 </div>
+              </div>
+              <div class="subscription-route">
+                <span>更新出口 · {{ subscriptionOutboundLabel(subscription.key) }}</span>
+                <span v-if="subscriptionResults.has(subscription.key)" :class="{ 'route-fallback': subscriptionResults.get(subscription.key)?.fallback }">
+                  {{ subscriptionOutcome(subscription.key) }}
+                </span>
               </div>
               <a-alert
                 v-if="subscription.error"
@@ -3146,7 +3218,55 @@ onUnmounted(() => {
                 <span>启用</span>
                 <a-switch v-model:checked="subscriptionForm.enabled" size="small" />
               </label>
+              <div class="field-row wide-field">
+                <span>更新出口</span>
+                <div class="outbound-target-row">
+                  <span>{{ subscriptionForm.update_outbound ? outboundLabel(subscriptionForm.update_outbound) : '默认代理' }}</span>
+                  <div class="toolbar-actions">
+                    <a-button size="small" @click="openOutboundPicker('subscription')">选择出口</a-button>
+                    <a-button v-if="subscriptionForm.update_outbound" size="small" @click="subscriptionForm.update_outbound = ''">清空</a-button>
+                  </div>
+                </div>
+                <span>仅代理更新使用。指定出口失败会回退到 current，直连更新不受影响。</span>
+              </div>
             </div>
+          </a-modal>
+          <a-modal
+            :open="!!outboundPicker"
+            :title="outboundPicker === 'subscription' ? '选择更新出口' : '选择动态出口 backend'"
+            @cancel="outboundPicker = ''"
+            :footer="null"
+            width="720px"
+          >
+            <a-tabs
+              v-model:activeKey="activeOutboundSourceKey"
+              class="member-source-tabs member-modal-tabs"
+              tab-position="left"
+              size="small"
+            >
+              <a-tab-pane
+                v-for="source in outboundSourceGroups"
+                :key="source.key"
+                :tab="`${source.name} (${arrayOrEmpty(source.nodes).length})`"
+              >
+                <div class="member-list">
+                  <button
+                    v-for="option in arrayOrEmpty(source.nodes)"
+                    :key="option.ref"
+                    class="outbound-option"
+                    :class="{ active: option.ref === pickedOutbound }"
+                    type="button"
+                    @click="selectOutboundTarget(option.ref)"
+                  >
+                    <span>
+                      <strong>{{ option.label }}</strong>
+                      <small>{{ option.protocol.toUpperCase() }} {{ option.subtitle }}</small>
+                    </span>
+                  </button>
+                  <div v-if="arrayOrEmpty(source.nodes).length === 0" class="empty-line">无可选 backend</div>
+                </div>
+              </a-tab-pane>
+            </a-tabs>
           </a-modal>
           <a-modal
             v-model:open="importModalOpen"
@@ -3425,47 +3545,10 @@ onUnmounted(() => {
                   />
                   <div class="outbound-target-row">
                     <span>{{ outboundLabel(selectedDynamicOutboundRule.outbound) }}</span>
-                    <a-button size="small" @click="outboundModalOpen = true">选择 backend</a-button>
+                    <a-button size="small" @click="openOutboundPicker('dynamic')">选择 backend</a-button>
                   </div>
                 </section>
 
-                <a-modal
-                  v-if="selectedDynamicOutboundRule"
-                  v-model:open="outboundModalOpen"
-                  title="选择动态出口 backend"
-                  :footer="null"
-                  width="720px"
-                >
-                  <a-tabs
-                    v-model:activeKey="activeOutboundSourceKey"
-                    class="member-source-tabs member-modal-tabs"
-                    tab-position="left"
-                    size="small"
-                  >
-                    <a-tab-pane
-                      v-for="source in outboundSourceGroups"
-                      :key="source.key"
-                      :tab="`${source.name} (${arrayOrEmpty(source.nodes).length})`"
-                    >
-                      <div class="member-list">
-                        <button
-                          v-for="option in arrayOrEmpty(source.nodes)"
-                          :key="option.ref"
-                          class="outbound-option"
-                          :class="{ active: option.ref === selectedDynamicOutboundRule.outbound }"
-                          type="button"
-                          @click="selectDynamicOutboundTarget(option.ref); outboundModalOpen = false"
-                        >
-                          <span>
-                            <strong>{{ option.label }}</strong>
-                            <small>{{ option.protocol.toUpperCase() }} {{ option.subtitle }}</small>
-                          </span>
-                        </button>
-                        <div v-if="arrayOrEmpty(source.nodes).length === 0" class="empty-line">无可选 backend</div>
-                      </div>
-                    </a-tab-pane>
-                  </a-tabs>
-                </a-modal>
               </div>
             </div>
           </a-tab-pane>

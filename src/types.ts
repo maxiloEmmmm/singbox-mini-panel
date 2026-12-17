@@ -82,6 +82,10 @@ export interface SubscriptionGroup {
   url: string
   /** 订阅请求 UA。 */
   user_agent: string
+  /** 代理更新时指定的出口，留空沿用全局设置。 */
+  update_outbound: string
+  /** 保留订阅自身的默认节点。 */
+  default?: string
   /** 订阅缓存中的代理节点。 */
   nodes: BackendNode[]
   /** 订阅缓存错误。 */
@@ -397,6 +401,13 @@ export interface PanelState {
   static: BackendNode[]
   /** 订阅分组列表。 */
   subscriptions: SubscriptionGroup[]
+  /** 本次手动更新的结果。例如指定出口超时后使用 current。 */
+  subscription_update?: {
+    /** 实际下载通道。 */
+    outbound: string
+    /** 是否经历回退。 */
+    fallback: boolean
+  }
   /** 手动导入分组列表。 */
   imports: ImportedNodeGroup[]
   /** 动态节点组列表。 */
@@ -495,6 +506,8 @@ export interface SubscriptionForm {
   enabled: boolean
   /** 请求 User-Agent。 */
   user_agent: string
+  /** 代理更新时指定的出口，留空沿用全局设置。 */
+  update_outbound: string
 }
 
 /** 导入表单适用于提交一份离线配置内容。 */

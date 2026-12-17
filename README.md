@@ -62,6 +62,15 @@ sboxctl install-openwrt
 
 sboxctl 优先使用同目录下的 `sing-box`，其次使用 `/usr/bin/sing-box`。在 Linux 上也可用 `sboxctl daemon` 前台运行。通过 systemd 部署 UU 时，若服务没有 `HOME`，为该服务设置 `SBOXCTL_UU_STATE_DIR`，指向仅服务账号可访问的持久凭据目录。
 
+### 订阅更新出口
+
+在订阅页点「修改 → 更新出口 → 选择出口」，可选静态节点、订阅节点、导入节点和动态组。保存并应用后生效。只改更新出口不会触发下载，也不会切换全局出口或添加域名规则。
+
+- 「更新」使用该订阅的 `update_outbound`，例如 `group-home`。留空时先用全局 `update.proxy`，未配置全局代理时跟随 `current`。
+- 指定出口下载失败或没有解析出可用节点时，用 `current` 重试一次。两次都失败会保留原缓存。取消请求不会触发回退。
+- 「更新不走代理」使用直连。开启 TUN 时，订阅的 DNS 和下载连接都绕过本机 TUN。
+- 自动更新由 `update.subscription_use_proxy` 控制，默认关闭。使用内核出口需要 sing-box 已运行。首次启动还没有节点缓存时，可先直连获取订阅或配置可用的外部代理。
+
 ## 后续
 
 - [ ] 在发布包中集成 singbox-x。

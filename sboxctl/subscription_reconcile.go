@@ -81,6 +81,11 @@ func ReconcileSubscriptionReferences(cfg Config, subKey string, oldNodes []Proxy
 	cfg.Policy.Fallback = fallback
 	for index := range cfg.Backend.Subscription {
 		sub := &cfg.Backend.Subscription[index]
+		// 任意订阅都可能引用本次消失的节点。示例：baji 更新出口引用 main 删除的节点。
+		if removedTargets[sub.UpdateOutbound] {
+			sub.UpdateOutbound = ""
+			report.Changed = true
+		}
 		if sub.Key != subKey {
 			continue
 		}
