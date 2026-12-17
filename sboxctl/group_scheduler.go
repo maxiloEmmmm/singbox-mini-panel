@@ -9,6 +9,8 @@ import (
 
 // groupScheduler 单独拥有探测、切换与结果提交权，工作协程只返回测量结果。
 type groupScheduler struct {
+	// inbound 跟随内核代次更新，验证时复用同一 DNS 入站。
+	inbound InboundConfig
 	// app 提供配置、日志以及 Clash API。
 	app *App
 	// process 标记当前内核代次。
@@ -40,6 +42,11 @@ func (a *App) RunDynamicGroupProber(ctx context.Context) {
 	defer timer.Stop()
 	recoverPrimary := time.NewTicker(groupProbeDelays[0])
 	defer recoverPrimary.Stop()
+	pending := a.GroupRuntime.dnsPending
+	var checked <-chan error
+	var reviewAfter <-chan time.Time
+	var target *probeGroup
+	var outbound string
 	for {
 		select {
 		case <-ctx.Done():
@@ -68,6 +75,38 @@ func (a *App) RunDynamicGroupProber(ctx context.Context) {
 					}
 				}
 			}
+		case <-pending:
+			target, outbound = s.dnsTarget()
+			if target != nil {
+				// 暂停接收直到本轮返回。新事件只能填满原通道的一个槽位。
+				pending = nil
+				checked = checkDNS(ctx, s.inbound)
+				reviewAfter = time.After(time.Millisecond * defaultProbeTimeoutMS)
+			}
+		case <-reviewAfter:
+			// 允许先复核节点，保留在途查询的所有权，防止超时后多轮重叠。
+			reviewAfter = nil
+			a.Logger.Warn("DNS 二次验证超时")
+			s.reviewDNS(ctx, target, outbound)
+		case err := <-checked:
+			checked = nil
+			pending = a.GroupRuntime.dnsPending
+			if ctx.Err() != nil {
+				return
+			}
+			if reviewAfter != nil {
+				if err == nil {
+					a.Logger.Info("DNS 二次验证通过")
+				} else {
+					a.Logger.Warn("DNS 二次验证失败 err=%v", err)
+					s.reviewDNS(ctx, target, outbound)
+				}
+			}
+			reviewAfter = nil
+			target = nil
+			outbound = ""
+		case <-a.GroupRuntime.dnsFailed:
+			s.reviewDNS(ctx, nil, "")
 		case tag := <-a.GroupRuntime.alerts:
 			if s.accept(tag, time.Now()) {
 				s.start(ctx, tag, 0)
@@ -107,6 +146,7 @@ func (s *groupScheduler) ready() bool {
 		return false
 	}
 	s.process = process
+	s.inbound = cfg.Inbound
 	s.groups = make(map[string]*probeGroup)
 	clear(s.backoff)
 	for _, group := range referencedDynamicGroups(cfg) {

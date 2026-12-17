@@ -69,6 +69,7 @@ const (
 	defaultClashAPIListen      = "127.0.0.1:9090"
 	defaultCurrentSelector     = "current"
 	defaultProbeURL            = "https://www.google.com/generate_204"
+	defaultFakeIPRange         = "198.18.0.0/15"
 	defaultProbeTimeoutMS      = 2000
 	defaultGroupProbeCycle     = 5 * time.Minute
 	singBoxStopWarnAfter       = 5 * time.Second
@@ -1573,6 +1574,8 @@ type ClashLogTracker struct {
 
 // trackedOutboundTag 表示连接 ID 对应的 outbound tag。
 type trackedOutboundTag struct {
+	// DNSCheck 表示验证专用 TCP 连接，其失败仅由查询协程提交一次。
+	DNSCheck bool
 	// Tag 是连接使用的 outbound tag。
 	Tag string
 	// SeenAt 是记录创建时间，用于淘汰旧连接。
@@ -1581,6 +1584,10 @@ type trackedOutboundTag struct {
 
 // GroupRuntime 表示动态组内存运行状态。
 type GroupRuntime struct {
+	// dnsPending 为容量一的唤醒通道，在途期间兼作 dirty 标记。
+	dnsPending chan struct{}
+	// dnsFailed 是验证域名本身的失败提示，不能重新发起 DNS 查询。
+	dnsFailed chan struct{}
 	// reload 通知调度器重新计算热切后的引用关系。
 	reload chan struct{}
 	// alerts 将业务异常交给唯一的动态组调度器。
@@ -2206,7 +2213,14 @@ func NewAppFromFlags() *App {
 
 // NewGroupRuntime 创建动态组内存状态，适用于 daemon 周期探测。
 func NewGroupRuntime() *GroupRuntime {
-	return &GroupRuntime{reload: make(chan struct{}, 1), alerts: make(chan string, 32), manual: make(chan manualProbe), Groups: map[string]*DynamicGroupStatus{}}
+	return &GroupRuntime{
+		dnsPending: make(chan struct{}, 1),
+		dnsFailed:  make(chan struct{}, 1),
+		reload:     make(chan struct{}, 1),
+		alerts:     make(chan string, 32),
+		manual:     make(chan manualProbe),
+		Groups:     map[string]*DynamicGroupStatus{},
+	}
 }
 
 // ResolveSingBoxRuntime 返回实际 sing-box 二进制和工作目录。
@@ -3046,6 +3060,10 @@ func (a *App) handleClashLogLine(ctx context.Context, tracker *ClashLogTracker, 
 	case "error":
 		// DNS 错误可能来自共享依赖，不能用于判定某一个代理节点故障。
 		if strings.Contains(payload, "dns: exchange failed") {
+			// 仅验证协程报告自身结果，晚到的内核日志不能复核新出口。
+			if a.GroupRuntime != nil && (tracker == nil || !tracker.Tags[logConnID(payload)].DNSCheck) {
+				a.GroupRuntime.noteDNSError(payload)
+			}
 			return
 		}
 		tag := outboundTagFromLogPayload(payload)
@@ -6660,13 +6678,14 @@ func (t *ClashLogTracker) Remember(payload string) {
 		return
 	}
 	connID := logConnID(payload)
+	ownDNS := strings.HasSuffix(payload, "connection to "+dnsCheckDest)
 	tag := outboundTagFromLogPayload(payload)
-	if connID == "" || tag == "" {
+	if connID == "" || tag == "" && !ownDNS {
 		return
 	}
 	now := time.Now()
 	t.cleanup(now)
-	t.Tags[connID] = trackedOutboundTag{Tag: tag, SeenAt: now}
+	t.Tags[connID] = trackedOutboundTag{Tag: tag, SeenAt: now, DNSCheck: ownDNS}
 }
 
 // TagFor 根据 error 日志里的连接 ID 反查 outbound tag。
@@ -6879,6 +6898,8 @@ func (a *App) BuildSingBoxConfig(cfg Config, backends []ProxyBackend, directRule
 	if len(cfg.GeoFiles.ProxyRuleSets) > 0 {
 		dnsRules = append(dnsRules, BuildProxyFakeIPDNSRule(cfg.GeoFiles.ProxyRuleSets))
 	}
+	// 单域名精确规则直接选中远程解析，普通业务沿用原有缓存及 FakeIP。
+	dnsRules = append([]map[string]any{{"domain": []string{dnsCheckDomain}, "server": "remote-dns", "disable_cache": true}}, dnsRules...)
 	dnsServers := []map[string]any{
 		{"type": "udp", "tag": "local-dns", "server": defaultBootstrapDNS},
 		{
@@ -6906,7 +6927,7 @@ func (a *App) BuildSingBoxConfig(cfg Config, backends []ProxyBackend, directRule
 	dnsServers = append(dnsServers, map[string]any{
 		"type":        "fakeip",
 		"tag":         "fakeip",
-		"inet4_range": "198.18.0.0/15",
+		"inet4_range": defaultFakeIPRange,
 	})
 	config := map[string]any{
 		"log": map[string]any{
